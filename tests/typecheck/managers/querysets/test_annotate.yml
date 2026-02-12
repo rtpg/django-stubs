@@ -495,3 +495,38 @@
         # Test name collision with model fields when field IS in values_list - should error
         User.objects.values_list("username", named=True).annotate(username=F("first_name"))  # E: Attribute "username" already defined on "django.contrib.auth.models.User"  [no-redef]
         User.objects.values_list("id", "username", named=True).annotate(username=F("first_name"))  # E: Attribute "username" already defined on "django.contrib.auth.models.User"  [no-redef]
+
+- case: test_annotate_custom_qs
+  main: |
+    from django.db import models
+    from typing import TypedDict, TypeVar, reveal_type
+    from django_stubs_ext import WithAnnotations
+    from django.db.models import Value
+    from django.db.models.manager import BaseManager
+    
+    class BarDict(TypedDict):
+      bar: str
+
+    class BazDict(TypedDict):
+        baz: str
+
+    _Model = TypeVar("_Model", bound=models.Model, covariant=True)
+
+    class FooQuerySet(models.QuerySet[_Model]):
+        def with_bar(self) -> FooQuerySet[WithAnnotations[_Model, BarDict]]:
+            return self.annotate(bar=Value("bar"))
+
+        def with_baz(self) -> FooQuerySet[WithAnnotations[_Model, BazDict]]:
+            return self.annotate(baz=Value("baz"))
+
+
+    FooManager = BaseManager.from_queryset(FooQuerySet)
+
+
+    class FooModel(models.Model):
+        objects = FooManager()
+        
+    reveal_type(FooModel.objects)  # N: Revealed type is FooManager[FooModel]
+    reveal_type(FooModel.objects.all())  # N: Revealed type is FooQuerySet[FooModel]
+    reveal_type(FooModel.objects.with_bar())  # N: Revealed type is FooQuerySet[FooModel@AnnotatedWith[TypedDict({'bar': Any})]]
+    reveal_type(FooModel.objects.with_bar().with_baz())  # N: Revealed type is  FooQuerySet[FooModel@AnnotatedWith[TypedDict({'bar': Any, 'baz': Any})]]
