@@ -1115,6 +1115,12 @@ def handle_annotated_type(ctx: AnalyzeTypeContext, fullname: str) -> MypyType:
         return AnyType(TypeOfAny.from_omitted_generics) if is_with_annotations else ctx.type
     type_arg = get_proper_type(ctx.api.analyze_type(args[0]))
     if not isinstance(type_arg, Instance) or not helpers.is_model_type(type_arg.type):
+        # For type variables or non-model types, preserve the full WithAnnotations
+        # structure so it can be resolved later after type variable substitution.
+        # Analyze all args but return the original type structure.
+        if is_with_annotations:
+            analyzed_args = [ctx.api.analyze_type(arg) for arg in args]
+            return ctx.type.copy_modified(args=analyzed_args)
         return type_arg
 
     fields_dict = None

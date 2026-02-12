@@ -247,6 +247,24 @@ def extract_model_type_from_queryset(queryset_type: Instance, api: TypeChecker) 
     return None
 
 
+def extract_first_type_arg_from_queryset(queryset_type: Instance) -> MypyType | None:
+    """
+    Extract the first type argument from a queryset, whether it's a concrete
+    model Instance or a type variable.
+
+    This is useful for generic querysets like `MyQuerySet[M, R]` where M is
+    a type variable bounded by Model.
+    """
+    for base_type in [queryset_type, *queryset_type.type.bases]:
+        if (
+            not len(base_type.args)
+            or base_type.type.has_base(fullnames.MANY_RELATED_MANAGER)
+        ):
+            continue
+        return get_proper_type(base_type.args[0])
+    return None
+
+
 def get_model_info_from_qs_ctx(
     ctx: MethodContext,
     django_context: "DjangoContext",

@@ -230,7 +230,9 @@ def gather_expression_types(ctx: MethodContext) -> dict[str, MypyType]:
 def extract_proper_type_queryset_annotate(ctx: MethodContext, django_context: DjangoContext) -> MypyType:
     django_model = helpers.get_model_info_from_qs_ctx(ctx, django_context)
     if django_model is None:
-        return AnyType(TypeOfAny.from_omitted_generics)
+        # Model type couldn't be determined (e.g., generic queryset with type variable).
+        # Return the default return type (Self) instead of Any.
+        return ctx.default_return_type
 
     default_return_type = get_proper_type(ctx.default_return_type)
     if not isinstance(default_return_type, Instance):

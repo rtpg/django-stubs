@@ -30,9 +30,12 @@ from mypy.types import (
     Overloaded,
     ProperType,
     TupleType,
+    TypeAliasType,
+    TypedDictType,
     TypeOfAny,
     TypeType,
     TypeVarType,
+    UnboundType,
     UnionType,
     get_proper_type,
 )
@@ -102,6 +105,7 @@ def get_method_type_from_dynamic_manager(
     for item in method_type.items:
         items.append(
             _process_dynamic_method(
+                api,
                 method_name,
                 item,
                 base_that_has_method=base_that_has_method,
@@ -114,6 +118,7 @@ def get_method_type_from_dynamic_manager(
 
 
 def _process_dynamic_method(
+    api: TypeChecker,
     method_name: str,
     method_type: CallableType,
     *,
@@ -151,9 +156,29 @@ def _process_dynamic_method(
                 _replace_type_var(arg_type, base_that_has_method.defn.type_vars[0].fullname, model_arg)
                 for arg_type in args_types
             ]
+    elif base_that_has_method.defn.type_vars:
+        # Handle querysets with multiple type variables (e.g., QuerySet[M, R]).
+        # Replace all type variables with the model type from the manager.
+        typed_var = manager_instance.args or queryset_info.bases[0].args
+        if (
+            typed_var
+            and isinstance((model_arg := get_proper_type(typed_var[0])), Instance)
+            and model_arg.type.has_base(fullnames.MODEL_CLASS_FULLNAME)
+            and helpers.is_model_type(model_arg.type)
+        ):
+            for type_var in base_that_has_method.defn.type_vars:
+                if isinstance(type_var, TypeVarType):
+                    ret_type = _replace_type_var(ret_type, type_var.fullname, model_arg)
+                    args_types = [
+                        _replace_type_var(arg_type, type_var.fullname, model_arg)
+                        for arg_type in args_types
+                    ]
     if base_that_has_method.self_type:
         # Manages -> Self returns
         ret_type = _replace_type_var(ret_type, base_that_has_method.self_type.fullname, queryset_instance)
+
+    # Transform any WithAnnotations types to annotated model types
+    ret_type = _resolve_with_annotations(api, ret_type)
 
     # Drop any 'self' argument as our manager is already initialized
     return method_type.copy_modified(
@@ -163,6 +188,97 @@ def _process_dynamic_method(
         variables=variables,
         ret_type=ret_type,
     )
+
+
+def _resolve_with_annotations(api: TypeChecker, typ: MypyType) -> MypyType:
+    """
+    Transform WithAnnotations[Model, TypedDict] types to annotated model types.
+
+    This is needed because the type analysis hook for WithAnnotations runs during
+    semantic analysis, but when we substitute type variables during type checking,
+    the hook doesn't re-run. This function performs the same transformation.
+    """
+    # Local import to avoid circular dependency
+    from mypy_django_plugin.transformers.models import get_annotated_type
+
+    # Handle TypeAliasType BEFORE calling get_proper_type (which expands aliases)
+    if isinstance(typ, TypeAliasType):
+        target = typ.alias.target
+        alias_tvars = typ.alias.alias_tvars
+
+        # Check if the target is an UnboundType representing WithAnnotations
+        if target is not None and isinstance(target, UnboundType):
+            if target.name == "WithAnnotations" and len(target.args) >= 2:
+                # Substitute the alias type variables with the actual args
+                # Build a mapping from alias_tvar to actual arg
+                tvar_map: dict[str, MypyType] = {}
+                for i, tvar in enumerate(alias_tvars):
+                    if i < len(typ.args) and isinstance(tvar, TypeVarType):
+                        tvar_map[tvar.fullname] = typ.args[i]
+
+                # Substitute in the target args
+                model_type_raw = target.args[0]
+                annotations_type = target.args[1]
+
+                # Substitute type variables in model_type
+                model_type = model_type_raw
+                if isinstance(model_type_raw, TypeVarType) and model_type_raw.fullname in tvar_map:
+                    model_type = tvar_map[model_type_raw.fullname]
+
+                model_type = get_proper_type(model_type)
+
+                if (isinstance(model_type, Instance)
+                    and helpers.is_model_type(model_type.type)):
+                    # Get the TypedDict
+                    annotations_proper = get_proper_type(annotations_type)
+                    if isinstance(annotations_proper, TypedDictType):
+                        return get_annotated_type(api, model_type, fields_dict=annotations_proper)
+
+        # Fallback: let get_proper_type handle the expansion
+        expanded = get_proper_type(typ)
+        return _resolve_with_annotations(api, expanded)
+
+    typ = get_proper_type(typ)
+
+    if isinstance(typ, Instance):
+        # First, recursively process type arguments
+        new_args = tuple(_resolve_with_annotations(api, arg) for arg in typ.args)
+        typ = typ.copy_modified(args=new_args)
+
+        # Check if this is a WithAnnotations type that needs transformation
+        if typ.type.fullname in fullnames.ANNOTATED_TYPES_FULLNAMES:
+            if len(typ.args) >= 2:
+                model_type = get_proper_type(typ.args[0])
+                annotations_type = get_proper_type(typ.args[1])
+
+                # Extract TypedDict from Annotations[TypedDict] if needed
+                if isinstance(annotations_type, Instance):
+                    if annotations_type.type.fullname == fullnames.ANNOTATIONS_FULLNAME:
+                        if annotations_type.args:
+                            annotations_type = get_proper_type(annotations_type.args[0])
+
+                if (
+                    isinstance(model_type, Instance)
+                    and helpers.is_model_type(model_type.type)
+                    and isinstance(annotations_type, TypedDictType)
+                ):
+                    return get_annotated_type(api, model_type, fields_dict=annotations_type)
+
+        return typ
+
+    if isinstance(typ, TupleType):
+        return typ.copy_modified(
+            items=[_resolve_with_annotations(api, item) for item in typ.items]
+        )
+
+    if isinstance(typ, UnionType):
+        return UnionType.make_union(
+            items=[_resolve_with_annotations(api, item) for item in typ.items],
+            line=typ.line,
+            column=typ.column,
+        )
+
+    return typ
 
 
 def _get_funcdef_type(definition: Node | None) -> ProperType | None:
@@ -246,6 +362,16 @@ def _replace_type_var(ret_type: MypyType, to_replace: str, replace_by: MypyType)
     """
     if isinstance(ret_type, TypeVarType) and ret_type.fullname == to_replace:
         return replace_by
+
+    # Handle UnboundType (e.g., from type aliases like WithAnnotations[M, TypedDict])
+    if isinstance(ret_type, UnboundType):
+        new_args = list(_replace_type_var(arg, to_replace, replace_by) for arg in ret_type.args)
+        return ret_type.copy_modified(args=new_args)
+
+    # Handle TypeAliasType (e.g., WithFoo[M] which is a type alias for WithAnnotations[M, TypedDict])
+    if isinstance(ret_type, TypeAliasType):
+        new_args = list(_replace_type_var(arg, to_replace, replace_by) for arg in ret_type.args)
+        return ret_type.copy_modified(args=new_args)
 
     ret_type = copy_type(get_proper_type(ret_type))
 
